@@ -94,9 +94,14 @@ NATURES = {
 }
 
 MODES_SALLE = {
-    "non_chauffee": "Salle non chauffée (aucun apport)",
+    "non_chauffee": "Aucun chauffage d'appoint",
     "electricite": "Chauffage électrique",
     "gaz_naturel": "Chauffage au gaz naturel",
+}
+
+MODES_APPORTS = {
+    "equipements": "Liste d'équipements",
+    "global": "Valeur globale (kW)",
 }
 
 ETAPES = {
@@ -119,6 +124,20 @@ POSTES_DEFAUT = [
      "debit_gpm": round(530.0 / 720, 2), "jours_an": 300, "temperature_C": 60.0},
 ]
 COLONNES_POSTES = ["inclure", "poste", "debit_gpm", "jours_an", "temperature_C"]
+
+# Équipements qui dégagent de la chaleur dans la salle mécanique
+COLONNES_APPORTS = ["equipement", "puissance_kw", "pertes_pct", "charge_pct", "heures_an"]
+
+# Modèles de thermopompes à comparer
+COLONNES_MODELES = ["modele", "unites", "puissance_kw", "cop", "t_air_ref", "t_eau_ref",
+                    "t_eau_max", "t_air_max", "cout_unitaire", "bruit_db"]
+
+# Tableaux modifiables : nom -> (colonnes, lignes par défaut)
+TABLEAUX = {
+    "postes": (COLONNES_POSTES, POSTES_DEFAUT),
+    "apports": (COLONNES_APPORTS, []),
+    "modeles": (COLONNES_MODELES, []),
+}
 
 # Valeurs par défaut de tous les champs « projet ». Les clés préfixées « p_ »
 # sont conservées d'une étape à l'autre et enregistrées dans le fichier projet.
@@ -147,9 +166,17 @@ DEFAUTS = {
     "p_dispo": 90.0,
     "p_stock_l": 0.0,
     "p_stock_t": 60.0,
+    "p_t_air_max": 0.0,
+    "p_apports_mode": "equipements",
+    "p_apports_kw": 0.0,
+    "p_apports_h": 8760.0,
+    "p_apports_simultanes": False,
+    "p_vent_kw": 0.0,
+    "p_vent_h": 0.0,
     "p_salle_part": 60.0,
     "p_salle_clim": False,
     "p_cop_clim": 3.0,
+    "p_clim_part": 30.0,
     "p_cout_u": 0.0,
     # Étape 5
     "p_ose_taux": 530.0,
@@ -173,10 +200,11 @@ for _k, _v in DEFAUTS.items():
     ss.setdefault(_k, list(_v) if isinstance(_v, list) else _v)
 ss.setdefault("step", 1)
 ss.setdefault("prix_energie", {})
-ss.setdefault("postes", [dict(p) for p in POSTES_DEFAUT])
-ss.setdefault("postes_ver", 0)
-if "postes_base" not in ss:
-    ss.postes_base = pd.DataFrame(ss.postes, columns=COLONNES_POSTES)
+for _nom, (_cols, _defaut) in TABLEAUX.items():
+    ss.setdefault(_nom, [dict(l) for l in _defaut])
+    ss.setdefault(f"{_nom}_ver", 0)
+    if f"{_nom}_base" not in ss:
+        ss[f"{_nom}_base"] = pd.DataFrame(ss[_nom], columns=_cols)
 
 
 def sources_tarif():
@@ -216,14 +244,27 @@ def prix(src):
     return float(ss.get(f"p_cout_{src}", PRIX_DEFAUT.get(src, 0.0)) or 0.0)
 
 
-def rebaser_postes():
-    """Fige le tableau des postes édité comme nouvelle base de l'éditeur."""
-    ss.postes_base = pd.DataFrame(ss.postes, columns=COLONNES_POSTES)
-    ss.postes_ver += 1
+def rebaser_tableaux():
+    """Fige les tableaux édités comme nouvelle base de leur éditeur.
+
+    L'éditeur garde ses modifications par rapport à une base fixe : on ne
+    change la base (et la clé de l'éditeur) qu'en changeant d'étape.
+    """
+    for nom, (cols, _) in TABLEAUX.items():
+        ss[f"{nom}_base"] = pd.DataFrame(ss[nom], columns=cols)
+        ss[f"{nom}_ver"] += 1
+
+
+def editeur(nom, **kwargs):
+    """Tableau modifiable dont le contenu est conservé entre les étapes."""
+    df = st.data_editor(ss[f"{nom}_base"], key=f"ed_{nom}_{ss[f'{nom}_ver']}",
+                        num_rows="dynamic", hide_index=True, width="stretch", **kwargs)
+    ss[nom] = df.to_dict("records")
+    return ss[nom]
 
 
 def aller(n):
-    rebaser_postes()
+    rebaser_tableaux()
     ss.step = n
 
 
@@ -249,16 +290,19 @@ init_sources()
 # PROJET : SAUVEGARDE / OUVERTURE
 # ═══════════════════════════════════════════════════════════════════════════
 def projet_json():
-    return projet.serialiser({k: ss[k] for k in ss.keys()}, ss.postes, ss.prix_energie)
+    return projet.serialiser({k: ss[k] for k in ss.keys()},
+                             {nom: ss[nom] for nom in TABLEAUX}, ss.prix_energie)
 
 
 def charger_projet(texte):
-    valeurs, postes, prix_energie = projet.deserialiser(texte)
+    valeurs, tableaux, prix_energie = projet.deserialiser(texte)
     for k, v in valeurs.items():
         ss[k] = v
-    ss.postes = postes or [dict(p) for p in POSTES_DEFAUT]
+    for nom, (_, defaut) in TABLEAUX.items():
+        lignes = tableaux.get(nom)
+        ss[nom] = lignes if lignes is not None else [dict(l) for l in defaut]
     ss.prix_energie = prix_energie
-    rebaser_postes()
+    rebaser_tableaux()
 
 
 with st.sidebar:
@@ -286,34 +330,92 @@ def besoin():
     return C.besoin_postes(ss.postes, ss.p_t_froide, ss.p_h_op)
 
 
-def scenario_pac():
-    """Performances de la PAC à partir des valeurs saisies (étapes 3 et 4)."""
+def apports_salle():
+    """Apports de chaleur de la salle : (kWh/an, kW moyens, heures/an)."""
+    if ss.p_apports_mode == "global":
+        h = min(max(float(ss.p_apports_h), 0.0), 8760.0)
+        return ss.p_apports_kw * h, float(ss.p_apports_kw), h
+    return C.apports_equipements(ss.apports)
+
+
+def pac_saisie():
+    """Caractéristiques de la PAC saisies à l'étape 4."""
+    return {"modele": ss.p_pac_modele, "n": ss.p_pac_n, "p": ss.p_pac_p, "cop": ss.p_pac_cop,
+            "t_air_ref": ss.p_t_air_ref, "t_eau_ref": ss.p_t_eau_ref,
+            "t_air_max": ss.p_t_air_max, "t_eau_max": 0.0, "cout_u": ss.p_cout_u}
+
+
+def pac_depuis_ligne(l):
+    """Caractéristiques d'une ligne du comparateur de modèles."""
+    return {"modele": l.get("modele") if isinstance(l.get("modele"), str) else "",
+            "n": l.get("unites"), "p": l.get("puissance_kw"), "cop": l.get("cop"),
+            "t_air_ref": l.get("t_air_ref"), "t_eau_ref": l.get("t_eau_ref"),
+            "t_eau_max": l.get("t_eau_max"), "t_air_max": l.get("t_air_max"),
+            "cout_u": l.get("cout_unitaire")}
+
+
+def _retenir_modele(ligne):
+    """Copie un modèle du comparateur dans les champs de l'étape 4."""
+    pac = pac_depuis_ligne(ligne)
+    ss.p_pac_modele = pac["modele"]
+    ss.p_pac_n = max(int(C.num(pac["n"], 1)), 1)
+    ss.p_pac_p = C.num(pac["p"])
+    ss.p_pac_cop = max(C.num(pac["cop"], 3.0), 0.1)
+    ss.p_t_air_ref = C.num(pac["t_air_ref"], 20.0)
+    ss.p_t_eau_ref = C.num(pac["t_eau_ref"], 60.0)
+    ss.p_t_air_max = C.num(pac["t_air_max"])
+    ss.p_cout_u = C.num(pac["cout_u"])
+
+
+def salle_pour(couvert, cop, p_corr):
+    apports_kwh, _, apports_h = apports_salle()
+    return C.bilan_salle(couvert, cop, p_corr, apports_kwh, apports_h,
+                         ss.p_salle_part / 100, ss.p_salle_mode, ss.p_salle_rdt / 100,
+                         ss.p_salle_clim, ss.p_cop_clim, ss.p_clim_part / 100,
+                         ss.p_vent_kw, ss.p_vent_h, prix("electricite"), prix("gaz_naturel"),
+                         simultanes=ss.p_apports_simultanes)
+
+
+def scenario_pac(pac=None):
+    """Performances d'une PAC dans les conditions du site (étapes 3 et 4).
+
+    pac : caractéristiques à évaluer (par défaut, celles saisies à l'étape 4) —
+    permet d'évaluer plusieurs modèles avec les mêmes conditions de site.
+    """
+    pac = pac or pac_saisie()
     b = besoin()
-    n = int(ss.p_pac_n)
+    n = max(int(C.num(pac["n"], 1)), 1)
+    p_unit = C.num(pac["p"])
+    cop_nom = max(C.num(pac["cop"], 3.0), 0.1)
     if ss.p_cop_auto:
-        cop, ratio = C.cop_corrige(ss.p_pac_cop, ss.p_t_air_ref, ss.p_t_eau_ref,
-                                   ss.p_t_salle, ss.p_t_eau_out)
+        cop, ratio = C.cop_corrige(cop_nom, C.num(pac["t_air_ref"], 20.0),
+                                   C.num(pac["t_eau_ref"], 60.0), ss.p_t_salle, ss.p_t_eau_out)
     else:
-        cop, ratio = float(ss.p_pac_cop), 1.0
-    cop = max(cop, 0.1)
-    p_corr = ss.p_pac_p * ss.p_fcorr * n
+        cop, ratio = cop_nom, 1.0
+    cop = max(cop, 1.0)
+    p_corr = p_unit * ss.p_fcorr * n
     dispo = ss.p_dispo / 100
     stockage = C.capacite_stockage_kwh(ss.p_stock_l, ss.p_stock_t, ss.p_t_froide)
     couvert, prod_jour = C.couverture(b["lignes"], p_corr, ss.p_h_op, dispo, stockage)
     vol_requis, p_min = C.stockage_requis(b["kwh_jour_pointe"], p_corr, ss.p_h_op, dispo,
                                           ss.p_stock_t, ss.p_t_froide)
-    conso = couvert / cop
-    salle = C.effet_salle(couvert, cop, ss.p_salle_part / 100, ss.p_salle_mode,
-                          ss.p_salle_rdt / 100, ss.p_salle_clim, ss.p_cop_clim,
-                          prix("electricite"), prix("gaz_naturel"))
+    salle = salle_pour(couvert, cop, p_corr)
+    chaleur_pour_tout, debouche = C.debouche_chaleur(salle["apports_kwh"], salle["fraction"],
+                                                     b["energie_kwh_an"])
     delta_eau = ss.p_t_eau_out - ss.p_t_eau_in
-    debit_eau_l_h = p_corr / (C.CP_EAU_KWH_KG_C * delta_eau) if delta_eau > 0 else None
+    alertes = []
+    t_eau_max, t_air_max = C.num(pac.get("t_eau_max")), C.num(pac.get("t_air_max"))
+    if t_eau_max and ss.p_t_eau_out > t_eau_max:
+        alertes.append(f"eau max. {t_eau_max:.0f} °C < sortie visée {ss.p_t_eau_out:.0f} °C")
+    if t_air_max and ss.p_t_salle > t_air_max:
+        alertes.append(f"air max. admis {t_air_max:.0f} °C < salle {ss.p_t_salle:.0f} °C")
     return {
+        "modele": pac.get("modele") or "",
         "besoin": b,
         "n": n,
         "cop": cop,
         "ratio_cop": ratio,
-        "p_nominale_totale": ss.p_pac_p * n,
+        "p_nominale_totale": p_unit * n,
         "p_corrigee": p_corr,
         "p_elec_kw": p_corr / cop,
         "stockage_kwh": stockage,
@@ -322,11 +424,80 @@ def scenario_pac():
         "couverture_pct": couvert / b["energie_kwh_an"] * 100 if b["energie_kwh_an"] > 0 else 0.0,
         "vol_requis": vol_requis,
         "p_min": p_min,
-        "conso_elec": conso,
+        "conso_elec": couvert / cop,
         "salle": salle,
-        "debit_eau_l_h": debit_eau_l_h,
-        "cout_total": ss.p_cout_u * n,
+        "chaleur_pour_tout_evacuer": chaleur_pour_tout,
+        "debouche": debouche,
+        "debit_eau_l_h": p_corr / (C.CP_EAU_KWH_KG_C * delta_eau) if delta_eau > 0 else None,
+        "cout_total": C.num(pac.get("cout_u")) * n,
+        "alertes": alertes,
     }
+
+
+def fractions_reference():
+    refs = sources_reference()
+    total = sum(float(ss.get(f"p_part_{x}", 0.0)) for x in refs)
+    if total <= 0:
+        return {x: 1.0 / len(refs) for x in refs}, total
+    return {x: float(ss.get(f"p_part_{x}", 0.0)) / total for x in refs}, total
+
+
+def analyse(s):
+    """Bilan économique et GES d'un scénario (référence, économies, OSE, PRI)."""
+    fractions, _ = fractions_reference()
+    couvert, sal = s["couvert"], s["salle"]
+    cout_reference = energie_evitee = 0.0
+    quantites, lignes_ref = {}, []
+    for src, f in fractions.items():
+        rdt = max(float(ss.get(f"p_rdt_{src}", 80.0)), 1.0) / 100
+        utile = couvert * f
+        primaire = utile / rdt
+        quantite = primaire / C.KWH_PAR_UNITE[src]
+        cout_src = quantite * prix(src)
+        cout_reference += cout_src
+        energie_evitee += primaire
+        quantites[src] = quantite
+        lignes_ref.append({
+            "Source": ENERGIE_LABELS[src], "Part (%)": f * 100, "Besoin couvert (kWh/an)": utile,
+            "Rendement (%)": rdt * 100, "Énergie consommée (kWh/an)": primaire,
+            "Quantité": quantite, "Unité": f"{C.UNITE_PHYSIQUE[src]}/an",
+            "Prix unitaire": prix(src), "Coût de référence ($/an)": cout_src,
+        })
+    cout_pac_energie = s["conso_elec"] * prix("electricite")
+    cout_pac_puissance = s["p_elec_kw"] * ss.p_prix_puissance * 12
+    cout_pac = cout_pac_energie + cout_pac_puissance
+    economie_brute = cout_reference - cout_pac
+    economie = economie_brute - sal["net"]
+    cout_projet = s["cout_total"]
+    puissance_ose = s["p_corrigee"] if ss.p_ose_auto else ss.p_ose_kw
+    appui_ose = min(puissance_ose * ss.p_ose_taux, cout_projet * ss.p_plafond / 100)
+    cout_net = cout_projet - appui_ose
+    facteurs = {src: float(ss[f"p_ges_{src}"]) for src in C.FACTEURS_GES_DEFAUT}
+    ges_kg, ges_ref_kg, _ = C.ges_evites_kg(quantites, s["conso_elec"], sal, facteurs)
+    return {
+        "fractions": fractions, "lignes_ref": lignes_ref, "quantites": quantites,
+        "cout_reference": cout_reference, "energie_evitee": energie_evitee,
+        "cout_pac_energie": cout_pac_energie, "cout_pac_puissance": cout_pac_puissance,
+        "cout_pac": cout_pac, "economie_brute": economie_brute, "economie": economie,
+        "cout_projet": cout_projet, "puissance_ose": puissance_ose, "appui_ose": appui_ose,
+        "cout_net": cout_net,
+        "pri_avant": cout_projet / economie if economie > 0 else None,
+        "pri_apres": cout_net / economie if economie > 0 else None,
+        "facteurs": facteurs, "ges_kg": ges_kg, "ges_ref_kg": ges_ref_kg,
+    }
+
+
+def economie_pour_cop(cop_test, s, cout_reference):
+    """Économie nette annuelle si la PAC avait le COP cop_test."""
+    couvert = s["couvert"]
+    sal = salle_pour(couvert, cop_test, s["p_corrigee"])
+    cout_pac = couvert / cop_test * prix("electricite")
+    cout_puissance = s["p_corrigee"] / cop_test * ss.p_prix_puissance * 12
+    return cout_reference - cout_pac - cout_puissance - sal["net"]
+
+
+def fmt_pri(v):
+    return f"{v:.1f} ans" if v is not None else "Non rentable"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -573,12 +744,8 @@ if ss.step == 3:
     st.markdown("#### 🚿 Postes de consommation")
     st.caption("Modifiez directement le tableau. Ajoutez une ligne en bas du tableau ; "
                "décochez « Inclure » pour exclure un poste sans le supprimer.")
-    edite = st.data_editor(
-        ss.postes_base,
-        key=f"ed_postes_{ss.postes_ver}",
-        num_rows="dynamic",
-        hide_index=True,
-        width="stretch",
+    editeur(
+        "postes",
         column_config={
             "inclure": st.column_config.CheckboxColumn("Inclure", default=True, width="small"),
             "poste": st.column_config.TextColumn("Poste de consommation", default="Nouveau poste",
@@ -592,7 +759,6 @@ if ss.step == 3:
                 default=float(ss.p_t_chaude), format="%.1f"),
         },
     )
-    ss.postes = edite.to_dict("records")
 
     b = besoin()
     if b["lignes"]:
@@ -702,8 +868,15 @@ if ss.step == 4:
                 help="Le COP est ajusté dans le même rapport que le COP théorique de Carnot entre "
                      "les conditions de la fiche et les conditions réelles. Décochez si vous saisissez "
                      "directement un COP déjà adapté (ex. tiré des tables de performance).")
+    c1, _ = st.columns([1, 4])
+    c1.number_input("Air max. admis par la PAC (°C)", min_value=0.0, step=1.0, key="p_t_air_max",
+                    help="Température d'air maximale en entrée de l'évaporateur selon la fiche "
+                         "(souvent 35 à 43 °C). Laissez 0 si inconnue.")
     if ss.p_t_eau_out <= ss.p_t_eau_in:
         st.warning("La température de sortie doit être supérieure à la température d'entrée.")
+    if ss.p_t_air_max and ss.p_t_salle > ss.p_t_air_max:
+        st.error(f"La salle ({ss.p_t_salle:.0f} °C) dépasse la température d'air maximale admise par "
+                 f"la PAC ({ss.p_t_air_max:.0f} °C) : risque d'arrêt en haute pression.")
 
     st.markdown("#### 📉 Capacité et disponibilité")
     c1, c2 = st.columns(2)
@@ -764,33 +937,114 @@ if ss.step == 4:
     c2.metric("Puissance électrique appelée", f"{s['p_elec_kw']:,.1f} kW")
 
     st.divider()
-    st.markdown("#### ❄️ Effet sur la salle mécanique")
-    st.caption("Une thermopompe air-eau intérieure prélève de la chaleur à l'air de la salle : "
-               "chaleur extraite = énergie fournie × (1 − 1/COP). En hiver, le chauffage du bâtiment "
-               "doit compenser cette perte (coût supplémentaire). En été, la salle est refroidie "
-               "gratuitement (crédit si elle est climatisée).")
-    st.radio("Chauffage qui compense la chaleur extraite en hiver", options=list(MODES_SALLE),
-             format_func=MODES_SALLE.get, key="p_salle_mode", horizontal=True, on_change=_maj_rdt_salle)
-    c1, c2, c3, c4 = st.columns(4)
-    c1.number_input("Part de l'énergie PAC en saison de chauffage (%)", min_value=0.0, max_value=100.0,
-                    step=5.0, key="p_salle_part",
-                    help="Au Québec, environ 55 à 65 % de l'année.")
-    c2.number_input("Rendement du chauffage de compensation (%)", min_value=1.0, max_value=400.0,
-                    step=1.0, key="p_salle_rdt", disabled=ss.p_salle_mode == "non_chauffee")
-    c3.checkbox("La salle est climatisée en été", key="p_salle_clim")
-    c4.number_input("COP de la climatisation", min_value=0.5, max_value=10.0, step=0.1,
-                    key="p_cop_clim", disabled=not ss.p_salle_clim)
-    if ss.p_salle_mode == "non_chauffee":
-        st.warning("Salle non chauffée : l'air va se refroidir et le COP de la PAC va baisser. "
-                   "Aucun coût de compensation n'est compté — prévoyez un apport de chaleur ou une "
-                   "source d'air suffisante.")
-    sal = s["salle"]
+    st.markdown("#### ❄️ Salle mécanique : apports de chaleur et refroidissement")
+    st.caption(
+        "La PAC prélève dans l'air de la salle : énergie fournie × (1 − 1/COP). Tant que ce "
+        "prélèvement ne dépasse pas la chaleur dégagée par les équipements, c'est de la chaleur "
+        "**récupérée** : la ventilation ou la climatisation n'a plus à l'évacuer. Seul l'excédent "
+        "refroidit la salle et doit, en saison de chauffage, être compensé par un chauffage d'appoint."
+    )
+
+    st.markdown("**Apports de chaleur des équipements de la salle**")
+    st.radio("Mode de saisie des apports", options=list(MODES_APPORTS), format_func=MODES_APPORTS.get,
+             key="p_apports_mode", horizontal=True, label_visibility="collapsed")
+    if ss.p_apports_mode == "global":
+        c1, c2 = st.columns(2)
+        c1.number_input("Apports moyens de la salle (kW)", min_value=0.0, step=5.0, key="p_apports_kw",
+                        help="Chaleur moyenne dégagée dans l'air de la salle quand les équipements "
+                             "fonctionnent (mesure, bilan de ventilation ou estimation).")
+        c2.number_input("Heures de présence des apports (h/an)", min_value=0.0, max_value=8760.0,
+                        step=100.0, key="p_apports_h")
+    else:
+        st.caption(
+            "Repères pour « pertes dans la salle » : compresseur d'air refroidi par air ≈ 90 % · "
+            "refroidi par eau ≈ 10 % · moteur ≈ 100 − rendement (5 à 10 %) · chaudière, pertes "
+            "d'enveloppe ≈ 0,5 à 2 % de la puissance · transformateur ≈ 1 à 2 %."
+        )
+        editeur(
+            "apports",
+            column_config={
+                "equipement": st.column_config.TextColumn("Équipement", default="Nouvel équipement",
+                                                          width="large"),
+                "puissance_kw": st.column_config.NumberColumn("Puissance (kW)", min_value=0.0,
+                                                              step=1.0, default=0.0),
+                "pertes_pct": st.column_config.NumberColumn(
+                    "Pertes dans la salle (%)", min_value=0.0, max_value=100.0, step=1.0, default=90.0,
+                    help="Part de la puissance dégagée en chaleur dans l'air de la salle."),
+                "charge_pct": st.column_config.NumberColumn(
+                    "Charge moyenne (%)", min_value=0.0, max_value=100.0, step=5.0, default=70.0),
+                "heures_an": st.column_config.NumberColumn(
+                    "Heures de marche / an", min_value=0, max_value=8760, step=100, default=6000),
+            },
+        )
+
+    st.checkbox("Les apports sont présents pendant la marche de la PAC (mêmes horaires de production)",
+                key="p_apports_simultanes",
+                help="Décoché (prudent) : les apports et la marche de la PAC sont supposés indépendants. "
+                     "Cochez si l'eau chaude est produite pendant que les équipements de la salle "
+                     "tournent (ex. production de jour, sans stockage hors heures).")
+    st.markdown("**Évacuation actuelle de la chaleur**")
+    c1, c2 = st.columns(2)
+    c1.number_input("Puissance des ventilateurs d'extraction (kW)", min_value=0.0, step=1.0,
+                    key="p_vent_kw")
+    c2.number_input("Heures de ventilation (h/an)", min_value=0.0, max_value=8760.0, step=100.0,
+                    key="p_vent_h",
+                    help="Leur consommation est réduite au prorata des apports évacués par la PAC.")
     c1, c2, c3 = st.columns(3)
-    puissance_evap = s["p_corrigee"] * sal["fraction"]
-    c1.metric("Puissance extraite de la salle", f"{puissance_evap:,.1f} kW",
-              help=f"≈ {puissance_evap / C.KW_PAR_TR:,.1f} tonnes de réfrigération")
-    c2.metric("Chaleur extraite", f"{sal['chaleur_kwh']:,.0f} kWh/an")
-    c3.metric("Dont en saison de chauffage", f"{sal['hiver_kwh']:,.0f} kWh/an")
+    c1.checkbox("La salle est aussi climatisée (ou refroidie par un groupe froid)", key="p_salle_clim")
+    c2.number_input("COP de la climatisation", min_value=0.5, max_value=10.0, step=0.1,
+                    key="p_cop_clim", disabled=not ss.p_salle_clim)
+    c3.number_input("Part de l'année climatisée (%)", min_value=0.0, max_value=100.0, step=5.0,
+                    key="p_clim_part", disabled=not ss.p_salle_clim)
+
+    st.markdown("**Si la PAC extrait plus que les apports (saison de chauffage)**")
+    st.radio("Chauffage d'appoint de la salle", options=list(MODES_SALLE),
+             format_func=MODES_SALLE.get, key="p_salle_mode", horizontal=True, on_change=_maj_rdt_salle)
+    c1, c2 = st.columns(2)
+    c1.number_input("Part de l'année en saison de chauffage (%)", min_value=0.0, max_value=100.0,
+                    step=5.0, key="p_salle_part", help="Au Québec, environ 55 à 65 % de l'année.")
+    c2.number_input("Rendement du chauffage d'appoint (%)", min_value=1.0, max_value=400.0,
+                    step=1.0, key="p_salle_rdt", disabled=ss.p_salle_mode == "non_chauffee")
+    if ss.p_salle_clim and ss.p_salle_part + ss.p_clim_part > 100:
+        st.warning("Saison de chauffage + période climatisée dépassent 100 % de l'année.")
+
+    s = scenario_pac()
+    sal = s["salle"]
+    if sal["apports_kwh"] <= 0:
+        st.info("Aucun apport déclaré : toute la chaleur prélevée est considérée comme excédentaire "
+                "(cas d'une salle sans équipements chauds). Déclarez les apports pour évaluer le "
+                "refroidissement de la salle.")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Apports moyens de la salle", f"{sal['apports_moy_kw']:,.1f} kW",
+              help=f"{sal['apports_kwh']:,.0f} kWh/an")
+    c2.metric("Puissance frigorifique PAC", f"{sal['p_evap_kw']:,.1f} kW",
+              help=f"≈ {sal['p_evap_kw'] / C.KW_PAR_TR:,.1f} tonnes de réfrigération, quand la PAC tourne")
+    c3.metric("Apports évacués par la PAC", f"{sal['part_apports_evacues'] * 100:,.0f} %")
+    c4.metric("Heures de marche PAC (équiv.)", f"{sal['heures_pac']:,.0f} h/an")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Chaleur récupérée (kWh/an)", f"{sal['recupere_kwh']:,.0f}")
+    c2.metric("Prélèvement excédentaire (kWh/an)", f"{sal['excedent_kwh']:,.0f}")
+    c3.metric("Gains ventilation + clim", f"{sal['credit']:,.0f} $/an")
+    c4.metric("Chauffage d'appoint", f"{sal['penalite']:,.0f} $/an")
+
+    if sal["apports_kwh"] > 0:
+        if sal["p_evap_kw"] < sal["apports_moy_kw"]:
+            st.caption(f"La puissance frigorifique ({sal['p_evap_kw']:,.1f} kW) est inférieure aux apports "
+                       f"moyens ({sal['apports_moy_kw']:,.1f} kW) : la PAC ne peut évacuer qu'une partie "
+                       "des apports, même en marche.")
+        if s["debouche"] is not None and s["debouche"] < 1:
+            st.warning(
+                f"**Débouché de chaleur limité.** Pour évacuer tous les apports, la PAC devrait produire "
+                f"{s['chaleur_pour_tout_evacuer']:,.0f} kWh/an d'eau chaude, mais l'eau chaude sanitaire "
+                f"n'en absorbe que {s['debouche'] * 100:,.0f} %. Le refroidissement de la salle est donc "
+                "limité par le besoin d'eau chaude : ajoutez un débouché (préchauffage de procédé, "
+                "chauffage des locaux) ou augmentez le stockage."
+            )
+        elif s["debouche"] is not None:
+            st.success("Le besoin d'eau chaude suffit à absorber la chaleur de tous les apports de la salle.")
+    if ss.p_salle_mode == "non_chauffee" and sal["excedent_kwh"] > 0:
+        st.warning("Sans chauffage d'appoint, le prélèvement excédentaire refroidit la salle et fait "
+                   "baisser le COP : vérifiez la température minimale admise par la PAC.")
 
     st.divider()
     st.markdown("#### 💰 Coût du projet")
@@ -799,23 +1053,86 @@ if ss.step == 4:
                     key="p_cout_u")
     c2.metric("Investissement total", f"{s['cout_total']:,.0f} $")
 
+    # -----------------------------------------------------------------------
+    # COMPARATEUR DE MODÈLES
+    # -----------------------------------------------------------------------
+    st.divider()
+    st.markdown("#### 🔀 Comparer plusieurs modèles")
+    st.caption("Saisissez les modèles candidats : chacun est évalué avec les mêmes conditions de site "
+               "(besoin, températures, stockage, salle, prix). Le modèle saisi plus haut est "
+               "toujours inclus.")
+    editeur(
+        "modeles",
+        column_config={
+            "modele": st.column_config.TextColumn("Modèle", default="Nouveau modèle", width="medium"),
+            "unites": st.column_config.NumberColumn("Unités", min_value=1, step=1, default=1),
+            "puissance_kw": st.column_config.NumberColumn("Puissance/unité (kW)", min_value=0.0,
+                                                          step=1.0, default=0.0),
+            "cop": st.column_config.NumberColumn("COP fiche", min_value=0.1, step=0.1, default=3.0),
+            "t_air_ref": st.column_config.NumberColumn("Air fiche (°C)", step=1.0, default=20.0),
+            "t_eau_ref": st.column_config.NumberColumn("Eau fiche (°C)", step=1.0, default=60.0),
+            "t_eau_max": st.column_config.NumberColumn("Eau max. (°C)", step=1.0),
+            "t_air_max": st.column_config.NumberColumn("Air max. (°C)", step=1.0),
+            "cout_unitaire": st.column_config.NumberColumn("Coût/unité ($)", min_value=0.0,
+                                                           step=1000.0, default=0.0, format="%.0f"),
+            "bruit_db": st.column_config.NumberColumn("Bruit (dB)", min_value=0.0, step=1.0),
+        },
+    )
+    choix = [l for l in ss.modeles if C.num(l.get("puissance_kw")) > 0]
+    if choix:
+        candidats = [(f"{ss.p_pac_modele or 'Modèle saisi'} (actuel)", pac_saisie(), None)] + [
+            (str(l.get("modele") or f"Modèle {i + 1}") if isinstance(l.get("modele"), str)
+             else f"Modèle {i + 1}", pac_depuis_ligne(l), l.get("bruit_db"))
+            for i, l in enumerate(choix)
+        ]
+        lignes_comp = []
+        for nom, pac, bruit in candidats:
+            sc = scenario_pac(pac)
+            an = analyse(sc)
+            lignes_comp.append({
+                "Modèle": nom,
+                "Unités": sc["n"],
+                "Puissance corrigée (kW)": sc["p_corrigee"],
+                "COP réel": sc["cop"],
+                "Froid (kW)": sc["salle"]["p_evap_kw"],
+                "ECS couverte (%)": sc["couverture_pct"],
+                "Apports évacués (%)": sc["salle"]["part_apports_evacues"] * 100,
+                "Économie ($/an)": an["economie"],
+                "Investissement ($)": sc["cout_total"],
+                "PRI après aide (ans)": an["pri_apres"],
+                "GES évités (t/an)": an["ges_kg"] / 1000,
+                "Bruit (dB)": C.num(bruit, None),
+                "Alertes": " · ".join(sc["alertes"]) or "—",
+            })
+        comp = pd.DataFrame(lignes_comp).sort_values("PRI après aide (ans)", na_position="last")
+        st.dataframe(comp, width="stretch", hide_index=True, column_config={
+            "Puissance corrigée (kW)": st.column_config.NumberColumn(format="%.1f"),
+            "COP réel": st.column_config.NumberColumn(format="%.2f"),
+            "Froid (kW)": st.column_config.NumberColumn(format="%.1f"),
+            "ECS couverte (%)": st.column_config.ProgressColumn(min_value=0, max_value=100,
+                                                                format="%.0f %%"),
+            "Apports évacués (%)": st.column_config.ProgressColumn(min_value=0, max_value=100,
+                                                                   format="%.0f %%"),
+            "Économie ($/an)": st.column_config.NumberColumn(format="localized"),
+            "Investissement ($)": st.column_config.NumberColumn(format="localized"),
+            "PRI après aide (ans)": st.column_config.NumberColumn(format="%.1f"),
+            "GES évités (t/an)": st.column_config.NumberColumn(format="%.1f"),
+        })
+        st.caption("Classement par PRI après aide ; un PRI vide signifie « non rentable ».")
+        c1, c2 = st.columns([3, 1])
+        idx = c1.selectbox("Modèle à retenir pour l'analyse", options=list(range(len(choix))),
+                           format_func=lambda i: candidats[i + 1][0], key="choix_modele")
+        c2.button("Utiliser ce modèle", on_click=_retenir_modele, args=(choix[idx or 0],),
+                  width="stretch")
+    else:
+        st.caption("Ajoutez au moins un modèle (avec sa puissance) pour afficher la comparaison.")
+
     navigation(prec=3, suiv=5)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # ÉTAPE 5 — ANALYSE FINALE : ÉNERGIE, GES, PRI ET ESTIMATION OSE
 # ═══════════════════════════════════════════════════════════════════════════
-def economie_pour_cop(cop_test, s, cout_reference):
-    """Économie nette annuelle si la PAC avait le COP cop_test."""
-    couvert = s["couvert"]
-    sal = C.effet_salle(couvert, cop_test, ss.p_salle_part / 100, ss.p_salle_mode,
-                        ss.p_salle_rdt / 100, ss.p_salle_clim, ss.p_cop_clim,
-                        prix("electricite"), prix("gaz_naturel"))
-    cout_pac = couvert / cop_test * prix("electricite")
-    cout_puissance = s["p_corrigee"] / cop_test * ss.p_prix_puissance * 12
-    return cout_reference - cout_pac - cout_puissance - sal["net"]
-
-
 if ss.step == 5:
     st.subheader("5. Analyse énergétique, économique et estimation OSE")
 
@@ -823,12 +1140,13 @@ if ss.step == 5:
     b = s["besoin"]
     sal = s["salle"]
     couvert = s["couvert"]
-    prix_elec = prix("electricite")
 
     if s["p_corrigee"] <= 0:
         st.warning("La puissance de la thermopompe est nulle : complétez l'étape 4.")
     if not ss.get("p_cout_electricite"):
         st.warning("Prix de l'électricité à 0 $ : indiquez-le à l'étape 1 pour calculer le coût de la PAC.")
+    for alerte in s["alertes"]:
+        st.error(f"Thermopompe hors plage : {alerte}.")
 
     # --- Situation de référence ---------------------------------------------
     st.markdown("#### Situation de référence — mix énergétique actuel")
@@ -839,60 +1157,32 @@ if ss.step == 5:
     if ignorees:
         st.warning("Sources non prises en compte (contenu énergétique non défini) : "
                    + ", ".join(ENERGIE_LABELS.get(x, x) for x in ignorees))
-
     cols = st.columns(len(refs))
     for col, src in zip(cols, refs):
         col.number_input(f"Part du besoin — {ENERGIE_LABELS[src]} (%)", min_value=0.0,
                          max_value=100.0, step=5.0, key=f"p_part_{src}")
-    total_parts = sum(ss[f"p_part_{x}"] for x in refs)
+    fractions, total_parts = fractions_reference()
     if total_parts <= 0:
         st.error("Les parts totalisent 0 % : répartition égale utilisée pour le calcul.")
-        fractions = {x: 1.0 / len(refs) for x in refs}
-    else:
-        if abs(total_parts - 100.0) > 0.01:
-            st.warning(f"Les parts totalisent {total_parts:.0f} % au lieu de 100 % : elles sont "
-                       "normalisées automatiquement.")
-        fractions = {x: ss[f"p_part_{x}"] / total_parts for x in refs}
+    elif abs(total_parts - 100.0) > 0.01:
+        st.warning(f"Les parts totalisent {total_parts:.0f} % au lieu de 100 % : elles sont "
+                   "normalisées automatiquement.")
 
-    cout_reference = 0.0
-    energie_evitee = 0.0
-    quantites = {}
-    lignes_ref = []
-    coherence = []
-    for src in refs:
-        rdt = max(float(ss.get(f"p_rdt_{src}", 80.0)), 1.0) / 100
-        utile = couvert * fractions[src]
-        primaire = utile / rdt
-        quantite = primaire / C.KWH_PAR_UNITE[src]
-        cout_src = quantite * prix(src)
-        cout_reference += cout_src
-        energie_evitee += primaire
-        quantites[src] = quantite
-        lignes_ref.append({
-            "Source": ENERGIE_LABELS[src],
-            "Part (%)": fractions[src] * 100,
-            "Besoin couvert (kWh/an)": utile,
-            "Rendement (%)": rdt * 100,
-            "Énergie consommée (kWh/an)": primaire,
-            "Quantité": quantite,
-            "Unité": f"{C.UNITE_PHYSIQUE[src]}/an",
-            "Prix unitaire": prix(src),
-            "Coût de référence ($/an)": cout_src,
-        })
-        if prix(src) <= 0:
-            st.warning(f"Prix de {ENERGIE_LABELS[src]} à 0 $ : le coût de référence est sous-estimé.")
-        conso_reelle = float(ss.get(f"p_conso_{src}", 0.0) or 0.0)
-        if conso_reelle > 0:
-            besoin_src = b["energie_kwh_an"] * fractions[src] / rdt / C.KWH_PAR_UNITE[src]
-            coherence.append((src, besoin_src, conso_reelle))
-
-    st.dataframe(pd.DataFrame(lignes_ref).style.format({
+    a = analyse(s)
+    st.dataframe(pd.DataFrame(a["lignes_ref"]).style.format({
         "Part (%)": "{:.1f}", "Besoin couvert (kWh/an)": "{:,.0f}", "Rendement (%)": "{:.1f}",
         "Énergie consommée (kWh/an)": "{:,.0f}", "Quantité": "{:,.0f}", "Prix unitaire": "{:.4f}",
         "Coût de référence ($/an)": "{:,.0f}",
     }), width="stretch", hide_index=True)
 
-    for src, besoin_src, conso_reelle in coherence:
+    for src, f in fractions.items():
+        if prix(src) <= 0:
+            st.warning(f"Prix de {ENERGIE_LABELS[src]} à 0 $ : le coût de référence est sous-estimé.")
+        conso_reelle = float(ss.get(f"p_conso_{src}", 0.0) or 0.0)
+        if conso_reelle <= 0:
+            continue
+        rdt = max(float(ss.get(f"p_rdt_{src}", 80.0)), 1.0) / 100
+        besoin_src = b["energie_kwh_an"] * f / rdt / C.KWH_PAR_UNITE[src]
         unite = C.UNITE_PHYSIQUE[src]
         ratio = besoin_src / conso_reelle
         if ratio > 1.0:
@@ -902,19 +1192,6 @@ if ss.step == 5:
         else:
             st.caption(f"Contrôle — {ENERGIE_LABELS[src]} : l'eau chaude représente environ "
                        f"{ratio * 100:,.0f} % de la consommation annuelle déclarée.")
-
-    # --- Économies ----------------------------------------------------------
-    cout_pac_energie = s["conso_elec"] * prix_elec
-    cout_pac_puissance = s["p_elec_kw"] * ss.p_prix_puissance * 12
-    cout_pac = cout_pac_energie + cout_pac_puissance
-    economie_brute = cout_reference - cout_pac
-    economie_annuelle = economie_brute - sal["net"]
-    cout_projet = s["cout_total"]
-    pri_avant = cout_projet / economie_annuelle if economie_annuelle > 0 else None
-
-    # --- GES ----------------------------------------------------------------
-    facteurs = {src: float(ss[f"p_ges_{src}"]) for src in C.FACTEURS_GES_DEFAUT}
-    ges_kg, ges_ref_kg, ges_projet_kg = C.ges_evites_kg(quantites, s["conso_elec"], sal, facteurs)
 
     # --- OSE ----------------------------------------------------------------
     st.divider()
@@ -928,13 +1205,6 @@ if ss.step == 5:
             st.number_input("Puissance admissible OSE (kW)", min_value=0.0, step=1.0, key="p_ose_kw")
     c3.number_input("Plafond d'aide (% du coût du projet)", min_value=0.0, max_value=100.0,
                     step=5.0, key="p_plafond")
-    puissance_ose = s["p_corrigee"] if ss.p_ose_auto else ss.p_ose_kw
-    appui_ose = min(puissance_ose * ss.p_ose_taux, cout_projet * ss.p_plafond / 100)
-    cout_net = cout_projet - appui_ose
-    pri_apres = cout_net / economie_annuelle if economie_annuelle > 0 else None
-
-    def _pri(v):
-        return f"{v:.1f} ans" if v is not None else "Non rentable"
 
     # --- Résultats ----------------------------------------------------------
     st.divider()
@@ -946,32 +1216,37 @@ if ss.step == 5:
     c4.metric("COP retenu", f"{s['cop']:.2f}")
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Énergie évitée (kWh/an)", f"{energie_evitee:,.0f}")
-    c2.metric("Coût de référence", f"{cout_reference:,.0f} $/an")
-    c3.metric("Coût PAC", f"{cout_pac:,.0f} $/an",
-              help=f"Énergie : {cout_pac_energie:,.0f} $ · puissance appelée : {cout_pac_puissance:,.0f} $")
-    c4.metric("Économie annuelle nette", f"{economie_annuelle:,.0f} $/an")
+    c1.metric("Énergie évitée (kWh/an)", f"{a['energie_evitee']:,.0f}")
+    c2.metric("Coût de référence", f"{a['cout_reference']:,.0f} $/an")
+    c3.metric("Coût PAC", f"{a['cout_pac']:,.0f} $/an",
+              help=f"Énergie : {a['cout_pac_energie']:,.0f} $ · puissance appelée : "
+                   f"{a['cout_pac_puissance']:,.0f} $")
+    c4.metric("Économie annuelle nette", f"{a['economie']:,.0f} $/an")
 
+    st.markdown("**Salle mécanique**")
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Économie avant effet salle", f"{economie_brute:,.0f} $/an")
-    c2.metric("Pénalité chauffage salle", f"{sal['penalite']:,.0f} $/an")
-    c3.metric("Crédit climatisation salle", f"{sal['credit']:,.0f} $/an")
+    c1.metric("Apports évacués par la PAC", f"{sal['part_apports_evacues'] * 100:,.0f} %",
+              help=f"{sal['recupere_kwh']:,.0f} kWh/an de chaleur récupérée")
+    c2.metric("Gains ventilation + clim", f"{sal['credit']:,.0f} $/an",
+              help=f"Ventilation : {sal['credit_vent']:,.0f} $ · climatisation : {sal['credit_clim']:,.0f} $")
+    c3.metric("Chauffage d'appoint", f"{sal['penalite']:,.0f} $/an")
     c4.metric("Effet net salle (+ = coût)", f"{sal['net']:+,.0f} $/an")
 
     st.divider()
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Coût projet", f"{cout_projet:,.0f} $")
-    c2.metric("Aide OSE estimée", f"{appui_ose:,.0f} $")
-    c3.metric("PRI avant aide", _pri(pri_avant))
-    c4.metric("PRI après aide", _pri(pri_apres))
+    c1.metric("Coût projet", f"{a['cout_projet']:,.0f} $")
+    c2.metric("Aide OSE estimée", f"{a['appui_ose']:,.0f} $")
+    c3.metric("PRI avant aide", fmt_pri(a["pri_avant"]))
+    c4.metric("PRI après aide", fmt_pri(a["pri_apres"]))
 
+    ges_kg = a["ges_kg"]
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("GES évités", f"{ges_kg / 1000:,.1f} t CO₂e/an")
     c2.metric("Sur 15 ans", f"{ges_kg * 15 / 1000:,.0f} t CO₂e")
     c3.metric("Réduction vs référence",
-              f"{ges_kg / ges_ref_kg * 100:,.0f} %" if ges_ref_kg > 0 else "—")
+              f"{ges_kg / a['ges_ref_kg'] * 100:,.0f} %" if a["ges_ref_kg"] > 0 else "—")
     c4.metric("Coût par tonne évitée (15 ans)",
-              f"{cout_net / (ges_kg * 15 / 1000):,.0f} $/t" if ges_kg > 0 else "—",
+              f"{a['cout_net'] / (ges_kg * 15 / 1000):,.0f} $/t" if ges_kg > 0 else "—",
               help="Coût net du projet (après aide) ÷ GES évités sur 15 ans, sans actualisation.")
     with st.expander("Facteurs d'émission utilisés"):
         st.caption("Valeurs indicatives pour le Québec (kg CO₂e par unité) — modifiables.")
@@ -981,6 +1256,7 @@ if ss.step == 5:
                              format="%.4f", step=0.01, key=f"p_ges_{src}")
 
     # --- Diagnostic ---------------------------------------------------------
+    pri_apres = a["pri_apres"]
     if pri_apres is None:
         st.error("🔴 Le projet augmente actuellement les coûts d'exploitation.")
     elif pri_apres <= 5:
@@ -994,15 +1270,15 @@ if ss.step == 5:
 
     if couvert > 0:
         st.caption(
-            f"Coût par kWh de chaleur utile — référence : {cout_reference / couvert:.4f} $/kWh · "
-            f"PAC (électricité) : {cout_pac / couvert:.4f} $/kWh · effet salle : "
+            f"Coût par kWh de chaleur utile — référence : {a['cout_reference'] / couvert:.4f} $/kWh · "
+            f"PAC (électricité) : {a['cout_pac'] / couvert:.4f} $/kWh · effet salle : "
             f"{sal['net'] / couvert:+.4f} $/kWh. Le projet est rentable seulement si la référence "
             "coûte plus cher que PAC + effet salle."
         )
         cop_min = None
         cop_test = 1.0
         while cop_test <= 10.0:
-            if economie_pour_cop(cop_test, s, cout_reference) > 0:
+            if economie_pour_cop(cop_test, s, a["cout_reference"]) > 0:
                 cop_min = cop_test
                 break
             cop_test += 0.05
@@ -1020,25 +1296,29 @@ if ss.step == 5:
     synthese = pd.DataFrame({
         "Paramètre": [
             "Bâtiment / projet", "Modèle de thermopompe", "Nombre d'unités", "Puissance admissible",
-            "COP retenu", "Stockage", "Besoin thermique du site", "Besoin couvert",
-            "Électricité consommée", "Énergie de référence évitée", "Économie annuelle nette",
+            "COP retenu", "Puissance frigorifique", "Stockage", "Besoin thermique du site",
+            "Besoin couvert", "Électricité consommée", "Énergie de référence évitée",
+            "Apports de la salle évacués", "Économie annuelle nette",
             "Effet net sur la salle (+ = coût)", "GES évités", "Investissement",
             "Aide OSE estimée", "PRI avant aide", "PRI après aide",
         ],
         "Valeur": [
-            ss.p_nom_batiment, ss.p_pac_modele or "—", str(s["n"]), f"{puissance_ose:,.1f} kW",
-            f"{s['cop']:.2f}", f"{ss.p_stock_l:,.0f} L à {ss.p_stock_t:.0f} °C",
+            ss.p_nom_batiment, ss.p_pac_modele or "—", str(s["n"]), f"{a['puissance_ose']:,.1f} kW",
+            f"{s['cop']:.2f}", f"{sal['p_evap_kw']:,.1f} kW",
+            f"{ss.p_stock_l:,.0f} L à {ss.p_stock_t:.0f} °C",
             f"{b['energie_kwh_an']:,.0f} kWh/an",
             f"{couvert:,.0f} kWh/an ({s['couverture_pct']:.1f} %)",
-            f"{s['conso_elec']:,.0f} kWh/an", f"{energie_evitee:,.0f} kWh/an",
-            f"{economie_annuelle:,.0f} $/an", f"{sal['net']:+,.0f} $/an",
-            f"{ges_kg / 1000:,.1f} t CO₂e/an", f"{cout_projet:,.0f} $", f"{appui_ose:,.0f} $",
-            _pri(pri_avant), _pri(pri_apres),
+            f"{s['conso_elec']:,.0f} kWh/an", f"{a['energie_evitee']:,.0f} kWh/an",
+            f"{sal['recupere_kwh']:,.0f} kWh/an ({sal['part_apports_evacues'] * 100:.0f} %)",
+            f"{a['economie']:,.0f} $/an", f"{sal['net']:+,.0f} $/an",
+            f"{ges_kg / 1000:,.1f} t CO₂e/an", f"{a['cout_projet']:,.0f} $", f"{a['appui_ose']:,.0f} $",
+            fmt_pri(a["pri_avant"]), fmt_pri(pri_apres),
         ],
     })
     st.dataframe(synthese, width="stretch", hide_index=True, height=35 * (len(synthese) + 1) + 3)
 
     # --- Export Excel -------------------------------------------------------
+    apports_kwh, apports_kw, apports_h = apports_salle()
     hypotheses = pd.DataFrame([
         ("Secteur", SECTEURS.get(ss.p_secteur)), ("Nature du projet", NATURES.get(ss.p_nature)),
         ("Sources actuelles", ", ".join(ENERGIE_LABELS.get(x, x) for x in ss.p_energie)),
@@ -1050,10 +1330,15 @@ if ss.step == 5:
         ("Conditions réelles air / eau sortie (°C)", f"{ss.p_t_salle} / {ss.p_t_eau_out}"),
         ("Correction du COP", "Oui" if ss.p_cop_auto else "Non"),
         ("Facteur de correction de capacité", ss.p_fcorr), ("Disponibilité (%)", ss.p_dispo),
-        ("Chauffage de compensation", MODES_SALLE.get(ss.p_salle_mode)),
+        ("Apports de la salle", f"{apports_kwh:,.0f} kWh/an ({apports_kw:,.1f} kW sur {apports_h:,.0f} h)"),
+        ("Apports simultanés à la marche de la PAC", "Oui" if ss.p_apports_simultanes else "Non (prudent)"),
+        ("Ventilation d'extraction", f"{ss.p_vent_kw} kW × {ss.p_vent_h:,.0f} h/an"),
+        ("Climatisation", f"COP {ss.p_cop_clim}, {ss.p_clim_part:.0f} % de l'année"
+         if ss.p_salle_clim else "Non"),
+        ("Chauffage d'appoint", MODES_SALLE.get(ss.p_salle_mode)),
         ("Part saison de chauffage (%)", ss.p_salle_part),
         ("Taux OSE ($/kW)", ss.p_ose_taux), ("Plafond OSE (%)", ss.p_plafond),
-        *[(f"Facteur GES {ENERGIE_LABELS[x]}", facteurs[x]) for x in facteurs],
+        *[(f"Facteur GES {ENERGIE_LABELS[x]}", a["facteurs"][x]) for x in a["facteurs"]],
     ], columns=["Hypothèse", "Valeur"])
     hypotheses["Valeur"] = hypotheses["Valeur"].astype(str)
     besoins_df = pd.DataFrame(b["lignes"]).rename(columns={
@@ -1066,7 +1351,10 @@ if ss.step == 5:
         synthese.to_excel(xw, sheet_name="Synthèse", index=False)
         hypotheses.to_excel(xw, sheet_name="Hypothèses", index=False)
         besoins_df.to_excel(xw, sheet_name="Besoins", index=False)
-        pd.DataFrame(lignes_ref).to_excel(xw, sheet_name="Référence", index=False)
+        pd.DataFrame(a["lignes_ref"]).to_excel(xw, sheet_name="Référence", index=False)
+        if ss.p_apports_mode == "equipements" and ss.apports:
+            pd.DataFrame(ss.apports, columns=COLONNES_APPORTS).to_excel(
+                xw, sheet_name="Apports salle", index=False)
         for feuille in xw.sheets.values():
             for colonne in feuille.columns:
                 largeur = max(len(str(c.value or "")) for c in colonne)

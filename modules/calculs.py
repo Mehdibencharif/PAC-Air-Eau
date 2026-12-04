@@ -170,42 +170,107 @@ def stockage_requis(besoin_jour_pointe, puissance_kw, heures_op, dispo, t_stocka
 # ---------------------------------------------------------------------------
 # SALLE MÉCANIQUE
 # ---------------------------------------------------------------------------
-def effet_salle(energie_couverte, cop, part_hiver, mode, rdt, climatisee,
-                cop_clim, prix_elec, prix_gaz):
-    """Chaleur prélevée à l'air de la salle et son effet économique.
+def apports_equipements(lignes):
+    """Apports de chaleur d'une liste d'équipements de la salle.
 
-    Retourne un dict : chaleur extraite (totale, hiver, été), énergie de
-    compensation consommée (kWh élec ou m³ gaz), pénalité, crédit et effet net
-    ($/an, positif = coût).
+    lignes : dicts {equipement, puissance_kw, pertes_pct, charge_pct, heures_an}
+      - pertes_pct : part de la puissance dégagée en chaleur dans l'air de la salle
+      - charge_pct : facteur de charge moyen pendant les heures de marche
+    Retourne (kWh/an, puissance moyenne pendant les heures de présence en kW,
+    heures de présence/an = maximum des heures saisies).
+    """
+    kwh = 0.0
+    heures = 0.0
+    for l in lignes:
+        p = num(l.get("puissance_kw"))
+        h = min(max(num(l.get("heures_an")), 0.0), 8760.0)
+        kw = p * num(l.get("pertes_pct"), 100.0) / 100 * num(l.get("charge_pct"), 100.0) / 100
+        kwh += kw * h
+        heures = max(heures, h)
+    return kwh, (kwh / heures if heures > 0 else 0.0), heures
+
+
+def bilan_salle(energie_couverte, cop, p_corrigee, apports_kwh, apports_h,
+                part_hiver, mode, rdt, climatisee, cop_clim, part_clim,
+                vent_kw, vent_h, prix_elec, prix_gaz, simultanes=False):
+    """Bilan thermique de la salle mécanique où est installée la PAC.
+
+    La PAC prélève dans l'air de la salle : énergie fournie × (1 − 1/COP).
+    - Tant que ce prélèvement ne dépasse pas les apports internes des
+      équipements (compresseurs, chaudières, moteurs…), c'est de la chaleur
+      récupérée : elle n'a plus à être évacuée par la ventilation ou la
+      climatisation (gain).
+    - L'excédent refroidit la salle : en saison de chauffage, il doit être
+      compensé par le chauffage du bâtiment (pénalité).
+    - En période de climatisation, tout le prélèvement réduit la charge de la
+      climatisation (gain).
+
+    Simultanéité : si `simultanes` est faux (prudent), les apports sont supposés
+    répartis indépendamment des heures de marche de la PAC ; s'il est vrai, ils
+    sont présents pendant toute la marche de la PAC (mêmes horaires de production).
+    Retourne un dict (énergies en kWh/an, montants en $/an, net positif = coût).
     """
     fraction = max(0.0, 1 - 1 / cop) if cop > 0 else 0.0
     chaleur = energie_couverte * fraction
-    hiver = chaleur * part_hiver
-    ete = chaleur - hiver
+    p_evap = p_corrigee * fraction
+    heures_pac = min(energie_couverte / p_corrigee, 8760.0) if p_corrigee > 0 else 0.0
+    apports_h = min(max(apports_h, 0.0), 8760.0)
+    g_moy = apports_kwh / apports_h if apports_h > 0 else 0.0
+    if simultanes:
+        heures_communes = min(heures_pac, apports_h)
+    else:
+        heures_communes = heures_pac * apports_h / 8760.0
+    recupere = min(chaleur, apports_kwh, min(p_evap, g_moy) * heures_communes)
+    excedent = chaleur - recupere
     rdt = max(rdt, 0.01)
 
+    # Excédent en saison de chauffage -> compensé par le chauffage du bâtiment
+    a_compenser = excedent * part_hiver
     elec_comp = gaz_comp = 0.0
     if mode == "electricite":
-        elec_comp = hiver / rdt
+        elec_comp = a_compenser / rdt
     elif mode == "gaz_naturel":
-        gaz_comp = hiver / rdt / KWH_PAR_UNITE["gaz_naturel"]
+        gaz_comp = a_compenser / rdt / KWH_PAR_UNITE["gaz_naturel"]
     penalite = elec_comp * prix_elec + gaz_comp * prix_gaz
 
-    elec_clim_evitee = ete / max(cop_clim, 0.01) if climatisee else 0.0
-    credit = elec_clim_evitee * prix_elec
+    # Climatisation : tout le prélèvement pendant la période de climatisation
+    elec_clim = chaleur * part_clim / max(cop_clim, 0.01) if climatisee else 0.0
+    # Ventilation : réduite au prorata des apports évacués par la PAC
+    part_evacuee = recupere / apports_kwh if apports_kwh > 0 else 0.0
+    elec_vent = max(vent_kw, 0.0) * min(max(vent_h, 0.0), 8760.0) * part_evacuee
 
+    credit_clim = elec_clim * prix_elec
+    credit_vent = elec_vent * prix_elec
     return {
         "fraction": fraction,
         "chaleur_kwh": chaleur,
-        "hiver_kwh": hiver,
-        "ete_kwh": ete,
+        "p_evap_kw": p_evap,
+        "heures_pac": heures_pac,
+        "apports_kwh": apports_kwh,
+        "apports_moy_kw": g_moy,
+        "recupere_kwh": recupere,
+        "excedent_kwh": excedent,
+        "a_compenser_kwh": a_compenser,
+        "part_apports_evacues": part_evacuee,
         "elec_compensation_kwh": elec_comp,
         "gaz_compensation_m3": gaz_comp,
-        "elec_clim_evitee_kwh": elec_clim_evitee,
+        "elec_clim_evitee_kwh": elec_clim,
+        "elec_vent_evitee_kwh": elec_vent,
         "penalite": penalite,
-        "credit": credit,
-        "net": penalite - credit,
+        "credit_clim": credit_clim,
+        "credit_vent": credit_vent,
+        "credit": credit_clim + credit_vent,
+        "net": penalite - credit_clim - credit_vent,
     }
+
+
+def debouche_chaleur(apports_kwh, fraction, besoin_ecs_kwh):
+    """Part de la chaleur nécessaire pour évacuer tous les apports que l'ECS
+    peut absorber. Retourne (chaleur à produire kWh/an, ratio ou None)."""
+    if apports_kwh <= 0 or fraction <= 0:
+        return 0.0, None
+    a_produire = apports_kwh / fraction
+    return a_produire, besoin_ecs_kwh / a_produire
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +280,7 @@ def ges_evites_kg(quantites_ref, conso_pac_kwh, salle, facteurs):
     """Émissions évitées (kg CO2e/an).
 
     quantites_ref : {source: quantité physique/an évitée}
-    salle         : résultat de effet_salle()
+    salle         : résultat de bilan_salle()
     """
     ref = sum(q * facteurs.get(src, 0.0) for src, q in quantites_ref.items())
     f_elec = facteurs.get("electricite", 0.0)
@@ -224,6 +289,6 @@ def ges_evites_kg(quantites_ref, conso_pac_kwh, salle, facteurs):
         conso_pac_kwh * f_elec
         + salle["elec_compensation_kwh"] * f_elec
         + salle["gaz_compensation_m3"] * f_gaz
-        - salle["elec_clim_evitee_kwh"] * f_elec
+        - (salle["elec_clim_evitee_kwh"] + salle["elec_vent_evitee_kwh"]) * f_elec
     )
     return ref - projet, ref, projet

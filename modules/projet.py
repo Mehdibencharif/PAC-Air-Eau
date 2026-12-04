@@ -19,20 +19,25 @@ def _propre(v):
     return v
 
 
-def serialiser(etat, postes, prix_energie):
+def serialiser(etat, tableaux, prix_energie):
+    """etat : valeurs de session ; tableaux : {nom: liste de lignes (dicts)}."""
     contenu = {
         "format": FORMAT,
-        "version": 1,
+        "version": 2,
         "enregistre_le": date.today().isoformat(),
         "valeurs": {k: etat[k] for k in sorted(etat.keys(), key=str) if str(k).startswith(PREFIXE)},
-        "postes": [{k: _propre(v) for k, v in p.items()} for p in postes],
+        "tableaux": {nom: [{k: _propre(v) for k, v in l.items()} for l in lignes]
+                     for nom, lignes in tableaux.items()},
         "prix_energie": prix_energie,
     }
     return json.dumps(contenu, ensure_ascii=False, indent=2, default=_json_defaut)
 
 
 def deserialiser(texte):
-    """Retourne (valeurs, postes, prix_energie) ; lève ValueError si le fichier est invalide."""
+    """Retourne (valeurs, tableaux, prix_energie) ; lève ValueError si le fichier est invalide.
+
+    Les fichiers de la version 1 (un seul tableau « postes ») restent lisibles.
+    """
     try:
         data = json.loads(texte)
     except json.JSONDecodeError as e:
@@ -40,4 +45,7 @@ def deserialiser(texte):
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise ValueError("ce fichier n'est pas un projet de l'outil thermopompe air-eau")
     valeurs = {k: v for k, v in (data.get("valeurs") or {}).items() if str(k).startswith(PREFIXE)}
-    return valeurs, data.get("postes") or [], data.get("prix_energie") or {}
+    tableaux = dict(data.get("tableaux") or {})
+    if "postes" in data and "postes" not in tableaux:
+        tableaux["postes"] = data["postes"]
+    return valeurs, tableaux, data.get("prix_energie") or {}

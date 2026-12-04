@@ -24,6 +24,25 @@ Les étapes sont accessibles directement par la barre de navigation ; les saisie
 sont conservées d'une étape à l'autre. Le projet peut être **enregistré et
 rouvert** (fichier `.json`, barre latérale).
 
+## Salle mécanique (PAC intérieure)
+
+Pensé pour les thermopompes installées dans une salle mécanique industrielle
+(compresseurs, chaudières, groupes froid) : la PAC y récupère la chaleur perdue
+et refroidit la salle.
+
+- **Apports de la salle** : liste d'équipements (puissance, % de pertes dans la
+  salle, charge, heures) ou valeur globale en kW.
+- **Bilan** : la chaleur prélevée par la PAC jusqu'à concurrence des apports est
+  *récupérée* (ventilation d'extraction et climatisation réduites → gain) ; seul
+  l'excédent doit être compensé par un chauffage d'appoint en hiver (pénalité).
+- **Simultanéité** : apports indépendants de la marche de la PAC (prudent) ou
+  présents pendant toute sa marche (mêmes horaires de production).
+- **Débouché de chaleur** : l'outil signale quand le besoin d'eau chaude est trop
+  faible pour évacuer tous les apports (la PAC ne refroidit que si elle produit).
+- **Comparateur** : plusieurs modèles évalués dans les mêmes conditions (COP réel,
+  froid, couverture, apports évacués, économie, PRI, GES, alertes de plage
+  d'eau et d'air), avec un bouton pour retenir le modèle choisi.
+
 ## Hypothèses de calcul importantes
 
 - **Couverture** : sans stockage, la PAC ne produit que pendant les heures
