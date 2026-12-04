@@ -1,0 +1,58 @@
+# Thème Clauger (design system Citizen Dev)
+# Navy = structure, rouge = accent ; Inter (titres) / Lato (texte) ; coins 8px.
+# Clair / sombre : suit automatiquement le réglage du système de l'utilisateur.
+
+[theme]
+font = "Lato:https://fonts.googleapis.com/css2?family=Lato:wght@400;700&display=swap, Helvetica, Arial, sans-serif"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@600;700;800&display=swap, Helvetica, Arial, sans-serif"
+headingFontWeights = [800, 700, 700, 600, 600, 600]
+baseRadius = "0.5rem"
+buttonRadius = "0.5rem"
+showSidebarBorder = false
+
+[theme.light]
+primaryColor = "#1c366c"
+backgroundColor = "#f2f4f7"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#111629"
+borderColor = "#d8deea"
+linkColor = "#1c366c"
+redColor = "#c0453d"
+greenColor = "#2e7d57"
+orangeColor = "#b07d1c"
+blueColor = "#2f6296"
+dataframeHeaderBackgroundColor = "#d8deea"
+chartCategoricalColors = ["#1c366c", "#d33f49", "#2f6296", "#2e7d57", "#b07d1c"]
+
+[theme.light.sidebar]
+backgroundColor = "#111629"
+secondaryBackgroundColor = "#1c2440"
+textColor = "#f2f4f7"
+primaryColor = "#d33f49"
+borderColor = "#1c2440"
+linkColor = "#7fa3df"
+
+[theme.dark]
+primaryColor = "#7fa3df"
+backgroundColor = "#111629"
+secondaryBackgroundColor = "#181f38"
+textColor = "#f2f4f7"
+borderColor = "#1c2440"
+linkColor = "#7fa3df"
+redColor = "#e07a72"
+greenColor = "#5cae86"
+orangeColor = "#d4a23f"
+blueColor = "#6ea8dd"
+dataframeHeaderBackgroundColor = "#1c2440"
+chartCategoricalColors = ["#7fa3df", "#e16972", "#6ea8dd", "#5cae86", "#d4a23f"]
+
+[theme.dark.sidebar]
+backgroundColor = "#1c2440"
+secondaryBackgroundColor = "#111629"
+textColor = "#f2f4f7"
+primaryColor = "#e16972"
+borderColor = "#111629"
+linkColor = "#7fa3df"
+
+[client]
+toolbarMode = "minimal"

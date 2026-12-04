@@ -1,0 +1,229 @@
+"""
+Calculs purs (sans Streamlit) de l'outil PAC air-eau : besoin en eau chaude,
+correction du COP, couverture du besoin avec ou sans stockage, effet sur la
+salle mécanique et émissions de GES.
+
+Tout est regroupé ici pour pouvoir être testé indépendamment de l'interface.
+"""
+
+GAL_US_TO_L = 3.78541
+CP_EAU_KWH_KG_C = 0.001163          # kWh / (kg·°C) ; 1 L d'eau ≈ 1 kg
+BTU_PAR_KWH = 3412.14
+KW_PAR_TR = 3.517                   # 1 tonne de réfrigération = 3,517 kW
+
+# Contenu énergétique (kWh par unité physique) — valeurs approximatives
+KWH_PAR_UNITE = {
+    "electricite": 1.0,
+    "gaz_naturel": 10.55,   # kWh/m³
+    "mazout": 10.7,         # kWh/L
+    "propane": 7.08,        # kWh/L
+}
+
+UNITE_PHYSIQUE = {
+    "electricite": "kWh",
+    "gaz_naturel": "m³",
+    "mazout": "L",
+    "propane": "L",
+}
+
+# Facteurs d'émission (kg CO2e par unité physique) — valeurs indicatives pour
+# le Québec, inspirées du Rapport d'inventaire national (RIN) et des données
+# d'Hydro-Québec. Modifiables dans l'interface.
+FACTEURS_GES_DEFAUT = {
+    "electricite": 0.0017,  # kg CO2e/kWh (réseau d'Hydro-Québec)
+    "gaz_naturel": 1.89,    # kg CO2e/m³
+    "mazout": 2.73,         # kg CO2e/L (mazout léger)
+    "propane": 1.54,        # kg CO2e/L
+}
+
+
+def num(v, defaut=0.0):
+    """Nombre propre : None, NaN ou texte invalide -> valeur par défaut."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return defaut
+    return defaut if f != f else f  # f != f <=> NaN
+
+
+# ---------------------------------------------------------------------------
+# BESOIN EN EAU CHAUDE
+# ---------------------------------------------------------------------------
+def besoin_postes(postes, temp_froide, heures_jour):
+    """Besoin thermique par poste de consommation.
+
+    postes : liste de dicts {poste, debit_gpm, jours_an, temperature_C, inclure}
+    Retourne un dict avec le détail par poste (dont l'énergie par jour
+    d'opération, utilisée pour la couverture) et les totaux.
+    """
+    lignes = []
+    for p in postes:
+        if p.get("inclure") is False:
+            continue
+        debit = num(p.get("debit_gpm"))
+        jours = int(min(max(num(p.get("jours_an")), 0), 366))
+        temp = num(p.get("temperature_C"), temp_froide)
+        delta_t = max(temp - temp_froide, 0.0)
+        volume_jour_l = debit * 60 * heures_jour * GAL_US_TO_L
+        kwh_jour = volume_jour_l * CP_EAU_KWH_KG_C * delta_t
+        lignes.append({
+            "poste": p.get("poste") if isinstance(p.get("poste"), str) else "",
+            "debit_gpm": debit,
+            "jours_an": jours,
+            "temperature_C": temp,
+            "delta_t": delta_t,
+            "volume_jour_l": volume_jour_l,
+            "kwh_jour": kwh_jour,
+            "kwh_an": kwh_jour * jours,
+        })
+
+    total_kwh_an = sum(l["kwh_an"] for l in lignes)
+    jours_max = max((l["jours_an"] for l in lignes), default=0)
+    heures_an = jours_max * heures_jour
+    return {
+        "lignes": lignes,
+        "debit_gpm": sum(l["debit_gpm"] for l in lignes),
+        "energie_kwh_an": total_kwh_an,
+        "energie_btu_an": total_kwh_an * BTU_PAR_KWH,
+        "kwh_jour_pointe": sum(l["kwh_jour"] for l in lignes if l["jours_an"] > 0),
+        "jours_max": jours_max,
+        "puissance_moyenne_kw": total_kwh_an / heures_an if heures_an > 0 else 0.0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# COP
+# ---------------------------------------------------------------------------
+def cop_carnot(t_source_C, t_eau_C):
+    """COP de Carnot en chauffage, avec un écart minimal de 5 °C."""
+    t_chaud = t_eau_C + 273.15
+    return t_chaud / max(t_eau_C - t_source_C, 5.0)
+
+
+def cop_corrige(cop_nominal, t_air_ref, t_eau_ref, t_air_reel, t_eau_reel):
+    """Ajuste le COP fabricant aux conditions réelles en conservant le même
+    rendement relatif à Carnot. Le ratio est borné à [0,3 ; 1,5] pour éviter
+    des valeurs aberrantes en cas de saisie extrême."""
+    ratio = cop_carnot(t_air_reel, t_eau_reel) / cop_carnot(t_air_ref, t_eau_ref)
+    ratio = min(max(ratio, 0.3), 1.5)
+    return cop_nominal * ratio, ratio
+
+
+# ---------------------------------------------------------------------------
+# COUVERTURE DU BESOIN
+# ---------------------------------------------------------------------------
+def capacite_stockage_kwh(volume_l, t_stockage, temp_froide):
+    return max(volume_l, 0.0) * CP_EAU_KWH_KG_C * max(t_stockage - temp_froide, 0.0)
+
+
+def production_jour_kwh(puissance_kw, heures_op, dispo, stockage_kwh):
+    """Énergie qu'une PAC peut livrer sur un jour d'opération.
+
+    Sans stockage, elle ne produit que pendant les heures d'opération. Avec un
+    réservoir, elle peut aussi chauffer de l'eau hors des heures d'opération,
+    dans la limite de la capacité du réservoir et des heures restantes.
+    """
+    heures_op = min(max(heures_op, 0.0), 24.0)
+    direct = puissance_kw * heures_op
+    hors_heures = min(stockage_kwh, puissance_kw * (24.0 - heures_op))
+    return (direct + hors_heures) * dispo
+
+
+def couverture(lignes, puissance_kw, heures_op, dispo, stockage_kwh):
+    """Énergie annuelle couverte par la PAC.
+
+    Hypothèse : les jours d'opération sont imbriqués (un poste qui fonctionne
+    200 j/an fonctionne lors de jours où ceux à 250 j/an fonctionnent aussi).
+    On découpe l'année en « types de jour » et on plafonne chaque jour à la
+    production journalière possible.
+    """
+    cap = production_jour_kwh(puissance_kw, heures_op, dispo, stockage_kwh)
+    paliers = sorted({l["jours_an"] for l in lignes if l["jours_an"] > 0}, reverse=True)
+    couvert = 0.0
+    for i, d in enumerate(paliers):
+        suivant = paliers[i + 1] if i + 1 < len(paliers) else 0
+        besoin_jour = sum(l["kwh_jour"] for l in lignes if l["jours_an"] >= d)
+        couvert += min(besoin_jour, cap) * (d - suivant)
+    return couvert, cap
+
+
+def stockage_requis(besoin_jour_pointe, puissance_kw, heures_op, dispo, t_stockage, temp_froide):
+    """Volume (L) de réservoir pour couvrir 100 % du jour de pointe.
+
+    Retourne (volume_l, puissance_min_kw) : volume_l vaut None si la PAC ne
+    suffit pas même en tournant 24 h/24 ; puissance_min_kw est alors la
+    puissance minimale requise.
+    """
+    if dispo <= 0:
+        return None, None
+    a_produire = besoin_jour_pointe / dispo
+    puissance_min = a_produire / 24.0
+    if puissance_kw < puissance_min:
+        return None, puissance_min
+    deficit = a_produire - puissance_kw * min(heures_op, 24.0)
+    if deficit <= 0:
+        return 0.0, puissance_min
+    par_litre = CP_EAU_KWH_KG_C * max(t_stockage - temp_froide, 1.0)
+    return deficit / par_litre, puissance_min
+
+
+# ---------------------------------------------------------------------------
+# SALLE MÉCANIQUE
+# ---------------------------------------------------------------------------
+def effet_salle(energie_couverte, cop, part_hiver, mode, rdt, climatisee,
+                cop_clim, prix_elec, prix_gaz):
+    """Chaleur prélevée à l'air de la salle et son effet économique.
+
+    Retourne un dict : chaleur extraite (totale, hiver, été), énergie de
+    compensation consommée (kWh élec ou m³ gaz), pénalité, crédit et effet net
+    ($/an, positif = coût).
+    """
+    fraction = max(0.0, 1 - 1 / cop) if cop > 0 else 0.0
+    chaleur = energie_couverte * fraction
+    hiver = chaleur * part_hiver
+    ete = chaleur - hiver
+    rdt = max(rdt, 0.01)
+
+    elec_comp = gaz_comp = 0.0
+    if mode == "electricite":
+        elec_comp = hiver / rdt
+    elif mode == "gaz_naturel":
+        gaz_comp = hiver / rdt / KWH_PAR_UNITE["gaz_naturel"]
+    penalite = elec_comp * prix_elec + gaz_comp * prix_gaz
+
+    elec_clim_evitee = ete / max(cop_clim, 0.01) if climatisee else 0.0
+    credit = elec_clim_evitee * prix_elec
+
+    return {
+        "fraction": fraction,
+        "chaleur_kwh": chaleur,
+        "hiver_kwh": hiver,
+        "ete_kwh": ete,
+        "elec_compensation_kwh": elec_comp,
+        "gaz_compensation_m3": gaz_comp,
+        "elec_clim_evitee_kwh": elec_clim_evitee,
+        "penalite": penalite,
+        "credit": credit,
+        "net": penalite - credit,
+    }
+
+
+# ---------------------------------------------------------------------------
+# GES
+# ---------------------------------------------------------------------------
+def ges_evites_kg(quantites_ref, conso_pac_kwh, salle, facteurs):
+    """Émissions évitées (kg CO2e/an).
+
+    quantites_ref : {source: quantité physique/an évitée}
+    salle         : résultat de effet_salle()
+    """
+    ref = sum(q * facteurs.get(src, 0.0) for src, q in quantites_ref.items())
+    f_elec = facteurs.get("electricite", 0.0)
+    f_gaz = facteurs.get("gaz_naturel", 0.0)
+    projet = (
+        conso_pac_kwh * f_elec
+        + salle["elec_compensation_kwh"] * f_elec
+        + salle["gaz_compensation_m3"] * f_gaz
+        - salle["elec_clim_evitee_kwh"] * f_elec
+    )
+    return ref - projet, ref, projet
