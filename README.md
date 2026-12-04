@@ -1,71 +1,69 @@
-# 💧 Sélecteur de thermopompe air-eau pour eau chaude sanitaire (Québec)
+# 💧 Thermopompe air-eau pour l'eau chaude sanitaire (Québec)
 
-Outil d'aide à la décision en Python/Streamlit pour :
-1. Estimer le besoin en eau chaude sanitaire (ECS) d'un logement
-2. Extraire automatiquement les caractéristiques d'une fiche technique PDF (COP, puissance, réservoir, plage de température, bruit, réfrigérant)
-3. Comparer et scorer les modèles disponibles selon le besoin réel
-4. Simuler les subventions applicables au Québec (LogisVert, Rénoclimat, CAMT)
+Outil Streamlit d'aide à la décision pour évaluer le remplacement d'un système
+de production d'eau chaude (gaz, mazout, propane, électricité) par une
+thermopompe air-eau, en secteur commercial, institutionnel, industriel ou agricole.
 
-## ⚠️ Important — précision sur les subventions
+## Parcours en 5 étapes
 
-Les montants exacts des programmes gouvernementaux changent souvent et varient
-selon le modèle précis (n° AHRI), le fournisseur d'électricité, le revenu du
-ménage, etc. **Ce que génère l'outil est une estimation indicative**, pas un
-montant garanti. Toutes les règles sont dans `data/subsidies_qc.yaml`, avec :
-- un champ `confidence` (`officiel` vs `estimation`)
-- un `source_url` vers la page officielle à consulter
-- un `last_verified` à mettre à jour quand tu revérifies
+1. **Bâtiment & énergie** — sources actuelles, équipements, rendements,
+   consommation annuelle et tarification (l'électricité est toujours demandée :
+   c'est elle qui alimente la thermopompe, frais de puissance compris).
+2. **Prix de l'énergie** — lecture des factures Hydro-Québec / Énergir
+   (PDF texte, PDF scanné ou photo via OCR) pour calculer un prix réel.
+3. **Besoin en ECS** — tableau des postes de consommation (débit, jours/an,
+   température) → besoin annuel, besoin un jour de pointe, puissance moyenne.
+4. **Thermopompe** — fiche technique PDF (préremplissage), COP corrigé selon les
+   températures réelles, couverture du besoin **avec ou sans réservoir de
+   stockage** (volume recommandé), effet sur la salle mécanique, coût.
+5. **Résultats** — mix de référence, économies, GES évités, aide OSE, PRI,
+   COP minimum de rentabilité, contrôle de cohérence avec la consommation
+   facturée et **export Excel**.
 
-**→ Avant de lancer ce projet en usage réel, vérifie et corrige les montants
-dans ce fichier YAML en consultant directement :**
-- Hydro-Québec — programme LogisVert
-- Transition énergétique Québec — Rénoclimat
-- Québec.ca — subventions rénovation (CAMT, mazout)
+Les étapes sont accessibles directement par la barre de navigation ; les saisies
+sont conservées d'une étape à l'autre. Le projet peut être **enregistré et
+rouvert** (fichier `.json`, barre latérale).
+
+## Hypothèses de calcul importantes
+
+- **Couverture** : sans stockage, la PAC ne produit que pendant les heures
+  d'opération ; un réservoir lui permet de produire aussi hors de ces heures,
+  dans la limite de sa capacité. Les jours d'opération des postes sont supposés
+  imbriqués.
+- **COP corrigé** : le COP fabricant est ajusté dans le même rapport que le COP
+  de Carnot entre les conditions de la fiche et les conditions réelles
+  (désactivable si le COP saisi vient déjà des tables de performance).
+- **GES** : facteurs d'émission indicatifs pour le Québec, modifiables dans
+  l'interface (`modules/calculs.py`).
+- **Aide OSE** : taux en $/kW et plafond saisis par l'utilisateur — valeurs de
+  travail à valider avec l'outil officiel.
 
 ## Installation
 
 ```bash
-git clone <ton-repo>
-cd thermopompe-eco
 python -m venv venv
-source venv/bin/activate  # ou venv\Scripts\activate sous Windows
+venv\Scripts\activate            # ou source venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-## Structure du projet
+L'OCR des factures nécessite les paquets système listés dans `packages.txt`
+(installés automatiquement sur Streamlit Community Cloud).
+
+## Structure
 
 ```
-thermopompe-eco/
-├── app.py                     # Application Streamlit (wizard 4 étapes)
-├── modules/
-│   ├── needs.py                # Calcul du besoin ECS (L/jour, kWh/jour, kW requis)
-│   ├── pdf_extractor.py         # Extraction par règles (regex) des fiches PDF
-│   ├── catalog.py               # Gestion du catalogue de modèles
-│   ├── subsidies.py             # Moteur de règles de subventions (piloté par YAML)
-│   └── recommender.py           # Scoring et classement des modèles
-├── data/
-│   ├── subsidies_qc.yaml        # Base de règles des subventions — À METTRE À JOUR
-│   └── catalog_sample.csv       # Catalogue d'exemple (placeholders à remplacer)
-└── requirements.txt
+app.py                      Interface Streamlit (5 étapes)
+modules/calculs.py          Calculs purs : besoin, COP, couverture, stockage, salle, GES
+modules/projet.py           Enregistrement / ouverture d'un projet (.json)
+modules/bill_extractor.py   Lecture des factures (texte PDF + OCR)
+modules/pdf_extractor.py    Lecture des fiches techniques de thermopompes
+tests/test_app.py           Tests (calculs + parcours complet de l'appli)
+.streamlit/config.toml      Thème Clauger
 ```
 
-## Limites connues de l'extraction PDF
+## Tests
 
-L'extraction est basée sur des expressions régulières cherchant des motifs
-courants (FR/EN) dans le texte du PDF. Elle fonctionne bien sur des fiches
-techniques bien structurées et **ne fonctionnera pas** sur :
-- des PDF scannés en image (nécessiterait de l'OCR, non inclus)
-- des fiches avec une mise en page en tableaux complexes où le texte extrait
-  perd sa structure
-
-Dans ces cas, les champs manquants sont clairement signalés dans l'interface
-et peuvent être saisis manuellement.
-
-## Prochaines étapes suggérées
-
-- [ ] Vérifier et corriger les montants réels dans `subsidies_qc.yaml`
-- [ ] Étoffer `catalog_sample.csv` avec de vrais modèles du marché québécois
-- [ ] Ajouter un export PDF/CSV du comparatif final
-- [ ] Ajouter l'OCR (ex: `pytesseract`) pour les fiches scannées
-- [ ] Persister le catalogue enrichi (base SQLite plutôt que CSV en mémoire)
+```bash
+python tests/test_app.py
+```
